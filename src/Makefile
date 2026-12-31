@@ -3,7 +3,7 @@ IOP_BIN = romflash.irx
 
 IOP_WARNFLAGS += -Wall -Wextra
 
-IOP_OBJS = imports.o romflash.o flashiop.o sector.o
+IOP_OBJS = imports.o romflash.o flashiop.o sector.o mx29.o
 
 all: $(IOP_BIN)
 

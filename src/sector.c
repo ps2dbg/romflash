@@ -738,11 +738,13 @@ static struct type_list_item type_list[] =
 	{ 73u, '\0', 8777, 65536, 280, &list_49[0] },
 	{ 95u, '\0', 8799, 65536, 71, &list_5f[0] },
 	{ 92u, '\0', 8796, 65536, 284, &list_5c[0] },
+	/* MX29LV320CB: eight 8 KiB bottom sectors, then sixty-three 64 KiB sectors. */
+	{ 0xA8, '\0', 0x22A8, 65536, 71, &list_5f[0] },
 	{ 0u, '\0', 0, 0, 0, NULL }
 };
 // clang-format on
 
-void flash_sector_erace_addr(struct rominfo_item *rii, int offset)
+void flash_sector_erase_addr(struct rominfo_item *rii, int offset)
 {
 	vu8 *effective_address_1;
 	vu8 *config_address_1_1;
@@ -789,36 +791,32 @@ void flash_sector_erace_addr(struct rominfo_item *rii, int offset)
 	CpuEnableIntr();
 }
 
-#if 0
-static void flash_sector_erace(struct rominfo_item *rii, struct flash_rom_work *frw)
-{
-	int cur_update_sector;
-
-	for ( cur_update_sector = frw->m_update_sector_lower; frw->m_update_sector_upper >= cur_update_sector; cur_update_sector += 1 )
-	{
-		flash_sector_erace_addr(rii, frw->m_type_list_element->m_sector_range[cur_update_sector].m_offset);
-	}
-}
-#endif
-
 static struct type_list_item *flash_set_offset(struct type_list_item *tli, int offset)
 {
 	int i;
+	int j;
+	/* Adjust offsets in a copy so the shared sector table stays intact.
+	 * Each lookup overwrites the copy because romflash uses one map at a time. */
+	static struct type_list_item view;
+	static struct type_list_inner_item sectors[sizeof(list_49) / sizeof(list_49[0])];
 
-	if (
-		(tli->m_sector_range[tli->m_sector_range_elements - 1].m_offset < offset) || (tli->m_sector_range_elements <= 0) )
+	if ( !tli || !tli->m_sector_range || tli->m_sector_range_elements <= 0 || offset < 0 )
 		return 0;
 	for ( i = 0; i < tli->m_sector_range_elements; i += 1 )
 	{
 		if ( tli->m_sector_range[i].m_offset == offset )
 		{
-			for ( ; i < tli->m_sector_range_elements; i += 1 )
+			view = *tli;
+			view.m_sector_range_elements -= i;
+			if ( (unsigned int)view.m_sector_range_elements > sizeof(sectors) / sizeof(sectors[0]) )
+				return 0;
+			for ( j = 0; j < view.m_sector_range_elements; j += 1 )
 			{
-				tli->m_sector_range[i].m_offset -= offset;
+				sectors[j] = tli->m_sector_range[i + j];
+				sectors[j].m_offset -= offset;
 			}
-			tli->m_sector_range = &tli->m_sector_range[i];
-			tli->m_sector_range_elements -= i;
-			return tli;
+			view.m_sector_range = sectors;
+			return &view;
 		}
 	}
 	return 0;
@@ -853,8 +851,14 @@ struct type_list_item *flash_type_search(const struct rominfo_item *rii)
 int flash_sector_search(struct type_list_item *tli, int offset_absolute, int block_size, struct flash_rom_work *frw)
 {
 	int i;
+	int flash_end;
 
-	if ( !tli || (tli->m_sector_range[tli->m_sector_range_elements - 1].m_offset + tli->m_sector_range[tli->m_sector_range_elements - 1].m_length < (offset_absolute + block_size)) )
+	if ( !tli || tli->m_sector_range_elements <= 0 || !tli->m_sector_range || offset_absolute < 0 || block_size <= 0 )
+		return 1;
+	flash_end = tli->m_sector_range[tli->m_sector_range_elements - 1].m_offset +
+		tli->m_sector_range[tli->m_sector_range_elements - 1].m_length;
+	if ( offset_absolute < tli->m_sector_range[0].m_offset || offset_absolute >= flash_end ||
+		block_size > flash_end - offset_absolute )
 		return 1;
 	frw->m_type_list_element = tli;
 	for ( i = 0; i < tli->m_sector_range_elements; i += 1 )
@@ -868,7 +872,7 @@ int flash_sector_search(struct type_list_item *tli, int offset_absolute, int blo
 	}
 	for ( ; i < tli->m_sector_range_elements; i += 1 )
 	{
-		if ( tli->m_sector_range[i].m_offset + tli->m_sector_range[i].m_length < (offset_absolute + block_size) )
+		if ( tli->m_sector_range[i].m_offset + tli->m_sector_range[i].m_length >= (offset_absolute + block_size) )
 		{
 			frw->m_update_sector_upper = i;
 			frw->m_update_length = tli->m_sector_range[i].m_offset + tli->m_sector_range[i].m_length - frw->m_update_offset;

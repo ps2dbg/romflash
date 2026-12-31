@@ -2,9 +2,11 @@
 intrman_IMPORTS_start
 I_CpuDisableIntr
 I_CpuEnableIntr
+I_CpuSuspendIntr
+I_CpuResumeIntr
 intrman_IMPORTS_end
 
-ioman_IMPORTS_end
+ioman_IMPORTS_start
 I_open
 I_close
 I_read
@@ -12,13 +14,14 @@ I_write
 I_lseek
 ioman_IMPORTS_end
 
-stdio_IMPORTS_end
+stdio_IMPORTS_start
 I_printf
 stdio_IMPORTS_end
 
-sysclib_IMPORTS_end
+sysclib_IMPORTS_start
 I_memset
 I_memcmp
+I_memcpy
 I_strcmp
 I_strtol
 I_strcat
@@ -26,6 +29,14 @@ I_strcpy
 I_prnt
 sysclib_IMPORTS_end
 
-sysmem_IMPORTS_end
+sysmem_IMPORTS_start
 I_AllocSysMemory
+I_FreeSysMemory
+I_QueryMaxFreeMemSize
 sysmem_IMPORTS_end
+
+thbase_IMPORTS_start
+I_DelayThread
+I_GetSystemTime
+I_SysClock2USec
+thbase_IMPORTS_end

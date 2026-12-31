@@ -18,6 +18,18 @@ Run the following on a host system in a terminal with [ps2client](https://github
 ps2client -h myps2 reset && ps2client -h myps2 execiop host1:/path/to/romflash.irx -param1 -param2 /path/to/datafile.rom
 ```
 
+Probe the DEV2 flash before writing a ROM image.
+
+```bash
+ps2client -h myps2 execiop host1:/path/to/romflash.irx -verbose -flash -probe
+```
+
+Write the ROM image after confirming that the probe found the expected flash device.
+
+```bash
+ps2client -h myps2 execiop host1:/path/to/romflash.irx -verbose -flash /path/to/datafile.rom
+```
+
 ## Links
 
 Relevant forum thread: https://bitbuilt.net/forums/index.php?threads/x.6503/  
@@ -29,4 +41,3 @@ Relevant forum thread: https://bitbuilt.net/forums/index.php?threads/x.6503/
 ## License
 
 MIT license; see `LICENSE` file for more information
-
