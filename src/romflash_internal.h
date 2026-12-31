@@ -74,17 +74,19 @@ struct romflash_sigcheck_res
 	volatile void *m_base_end;
 	int m_manufacturer_res;
 	int m_device_id_res;
+	u16 m_probe_data[16];
 };
 
 int vprintf(const char *format, va_list va);
 void _wait(int count);
+void flash_print_percentage(unsigned int in_percentage, unsigned int in_bar_size);
 void flash_reset(struct rominfo_item *rii);
-void flash_write(struct rominfo_item *rii, int offset, void *src_addr, int block_size);
+int flash_write(struct rominfo_item *rii, int offset, void *src_addr, int block_size);
 void flash_write_fast(struct rominfo_item *rii, int offset, void *src_addr, int block_size);
 int flash_verify(struct rominfo_item *rii, int offset, u8 *addr, int block_size);
 struct rominfo_item *flash_probe(struct rominfo_item *rii);
-void flash_chip_erace(struct rominfo_item *rii);
-void flash_sector_erace_addr(struct rominfo_item *rii, int offset);
+void flash_chip_erase(struct rominfo_item *rii);
+void flash_sector_erase_addr(struct rominfo_item *rii, int offset);
 struct type_list_item *flash_type_search(const struct rominfo_item *rii);
 int flash_sector_search(struct type_list_item *tli, int offset_absolute, int block_size, struct flash_rom_work *frw);
 

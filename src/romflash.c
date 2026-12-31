@@ -1,4 +1,5 @@
 
+#include "mx29.h"
 #include "romflash_internal.h"
 
 // clang-format off
@@ -17,6 +18,7 @@ static const char *usage_str =
 	"      -dev1     : 2Mbyte dev1 flash ( addr:0x1fa00000, size:0x00200000 )\n"
 	"      -dev1e0   : 4Mbyte dev1 flash ( addr:0x1e000000, size:0x00400000 )\n"
 	"                             set base address to dev1 address register\n"
+	"      -mx29dev1 : MX29LV320CB dev1 flash ( rom1, 4M, 16bit )\n"
 	"      -if3flash : interface3 board flash\n"
 	"      -if3dev1  : interface3 board dev1 flash (4MB * n)\n"
 	"      -if3_12m  : interface3 board dev1 flash (12MB)\n"
@@ -135,6 +137,22 @@ static struct rominfo_item default_list[] =
 		4194304,
 		4,
 		95,
+		8,
+		0,
+		0,
+		0
+	},
+	{
+		"MX29LV320CB, boot, 4M flash (0xC2/0xA8)",
+		(void *)0xBF801010,
+		0x162D4F,
+		(void *)0xBFC00000,
+		2,
+		2730,
+		1365,
+		4194304,
+		0xC2,
+		0xA8,
 		8,
 		0,
 		0,
@@ -790,6 +808,27 @@ static struct rominfo_item mpu4b64k_list[] =
 	},
 	{ NULL, NULL, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
+static struct rominfo_item mx29dev1_list[] =
+{
+	{
+		"MX29LV320CB, dev1, 4M flash (0xC222)",
+		(void *)0xBF80100C,
+		0x18344F,
+		(void *)0xBE000000,
+		1,
+		2730,
+		1365,
+		4194304,
+		0xC2,
+		0x22,
+		16,
+		0xBE000000,
+		0,
+		0
+	},
+	{ NULL, NULL, 0, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+};
+
 static struct table_item table[] =
 {
 	{ "-flash", &default_list[0] },
@@ -806,7 +845,8 @@ static struct table_item table[] =
 	{ "-if3_12m", &if3dev1_12m_list[0] },
 	{ "-if3_4m", &if3dev1_4m_list[0] },
 	{ "-njig8", &njig8_4m_list[0] },
-	{ "-njig16", &njig16_4m_list[0] }
+	{ "-njig16", &njig16_4m_list[0] },
+	{ "-mx29dev1", &mx29dev1_list[0] },
 };
 int probe_verbose = 0;
 int non_windup = 0;
@@ -843,6 +883,8 @@ static void my_stdio_prnt_callback(void *userdata, int c)
 			return;
 		case 10:
 			my_stdio_prnt_callback(context, '\r');
+			/* Adding the carriage return may have flushed the buffer. */
+			current_length = context->current_length;
 			break;
 	}
 	tmp_buf[current_length] = c;
@@ -850,8 +892,8 @@ static void my_stdio_prnt_callback(void *userdata, int c)
 	context->current_length = current_length;
 	if ( current_length == 64 )
 	{
-		context->current_length = 0;
 		write(context->fd, tmp_buf, current_length);
+		context->current_length = 0;
 	}
 }
 
@@ -915,6 +957,11 @@ static int FileOpenAndCheck(struct rominfo_item *fii, struct romflash_info *rfw,
 	int fd;
 	int filesize_res;
 
+	if ( rfw->m_option_block <= 0 )
+	{
+		printf("\tinvalid block size [0x%08x]\n", (unsigned int)rfw->m_option_block);
+		return 1;
+	}
 	fd = fileopen(inputfile, 1);
 	if ( fd < 0 )
 	{
@@ -935,7 +982,8 @@ static int FileOpenAndCheck(struct rominfo_item *fii, struct romflash_info *rfw,
 				message(rfw, " inputfile: %s  size: %x(%dbytes)\n", inputfile, filesize_res, filesize_res);
 				return 0;
 			}
-			printf("\ttoo large block size !!!\n");
+			printf("\tcan't allocate image buffer: requested 0x%x bytes, largest free block 0x%x bytes\n",
+				(unsigned int)rfw->m_option_block, (unsigned int)QueryMaxFreeMemSize());
 		}
 		else
 		{
@@ -951,23 +999,70 @@ static int FileOpenAndCheck(struct rominfo_item *fii, struct romflash_info *rfw,
 	return 1;
 }
 
+static int stage_start(const struct romflash_info *rfw, iop_sys_clock_t *start)
+{
+	if ( !(rfw->m_option_flags & 4) )
+		return 0;
+	/* Give UDPTTY time to send the progress message before flash operations
+	 * can delay network output. */
+	DelayThread(10000);
+	return GetSystemTime(start) == 0;
+}
+
+static void stage_finish(const struct romflash_info *rfw, iop_sys_clock_t *start, int timed, const char *name)
+{
+	iop_sys_clock_t end;
+	iop_sys_clock_t elapsed;
+	u32 sec;
+	u32 usec;
+
+	if ( !timed || GetSystemTime(&end) != 0 )
+		return;
+	elapsed.lo = end.lo - start->lo;
+	elapsed.hi = end.hi - start->hi - (end.lo < start->lo);
+	SysClock2USec(&elapsed, &sec, &usec);
+	v_message(rfw, "\n  %s: %u.%03u s\n", name, sec, usec / 1000);
+	DelayThread(10000);
+}
+
 static int ReadData(struct romflash_info *rfw, int offset, unsigned int size)
 {
 	int lseek_res;
+	unsigned int done;
+	iop_sys_clock_t start;
+	int timed;
 
 	*((vu8 *)0xBF802070) = 2;
+	message(rfw, "  Reading [offset:0x%x] ...", offset);
+	timed = stage_start(rfw, &start);
 	lseek_res = lseek(rfw->m_fd, offset, 0);
 	if ( lseek_res != offset )
+	{
+		stage_finish(rfw, &start, timed, "Host read (seek failed)");
 		return 1;
-	message(rfw, "  Reading [offset:0x%x] ...", lseek_res);
-	read(rfw->m_fd, rfw->m_option_addr, size);
+	}
+	for ( done = 0; done < size; )
+	{
+		int result = read(rfw->m_fd, (char *)rfw->m_option_addr + done, size - done);
+
+		if ( result <= 0 || (unsigned int)result > size - done )
+		{
+			printf(" file read failed at 0x%x (read returned %d)\n", offset + done, result);
+			stage_finish(rfw, &start, timed, "Host read (failed)");
+			return 1;
+		}
+		done += result;
+	}
 	message(rfw, " 0x%x(%dbytes)\n", size, size);
+	stage_finish(rfw, &start, timed, "Host read");
 	return 0;
 }
 
 static int FlashWriteAndVerify(struct rominfo_item *fii, struct romflash_info *rfw, int offset, int block_size)
 {
 	int flash_verify_result;
+	iop_sys_clock_t start;
+	int timed;
 
 	*((vu8 *)0xBF802070) = 4;
 	v_message(
@@ -981,22 +1076,31 @@ static int FlashWriteAndVerify(struct rominfo_item *fii, struct romflash_info *r
 		(char *)fii->m_base_address + offset,
 		(char *)fii->m_base_address + offset + block_size - 1);
 	flash_verify_result = 0;
+	timed = stage_start(rfw, &start);
 	if ( (rfw->m_option_flags & 0x22) == 34 )
 		flash_write_fast(fii, offset, rfw->m_option_addr, block_size);
 	else
-		flash_write(fii, offset, rfw->m_option_addr, block_size);
+		flash_verify_result = flash_write(fii, offset, rfw->m_option_addr, block_size);
+	stage_finish(rfw, &start, timed, flash_verify_result ? "Program (failed)" : "Program");
+	if ( flash_verify_result )
+	{
+		printf("program failed!!!\n");
+		return flash_verify_result;
+	}
 	if ( rfw->m_option_verify )
 	{
 		int flash_verify_trycnt;
 
 		*((vu8 *)0xBF802070) = 8;
 		message(rfw, "\n  Verify flash memory (x%d) ", rfw->m_option_verify);
+		timed = stage_start(rfw, &start);
 		for ( flash_verify_trycnt = 0; !flash_verify_result && (flash_verify_trycnt < rfw->m_option_verify);
 					flash_verify_trycnt += 1 )
 		{
 			flash_verify_result |= flash_verify(fii, offset, (u8 *)rfw->m_option_addr, block_size);
 			message(rfw, " ");
 		}
+		stage_finish(rfw, &start, timed, "Verify");
 		if ( !flash_verify_result )
 			message(rfw, "\n  Wrote flash memory\n");
 	}
@@ -1004,31 +1108,42 @@ static int FlashWriteAndVerify(struct rominfo_item *fii, struct romflash_info *r
 	return flash_verify_result;
 }
 
-static void FlashSectorErace(struct rominfo_item *rii, const struct romflash_info *rfw, struct flash_rom_work *frw)
+static int FlashSectorErase(struct rominfo_item *rii, const struct romflash_info *rfw, const struct flash_rom_work *frw)
 {
-	int update_sector_cur;
+	int first = frw->m_update_sector_lower;
+	int last = frw->m_update_sector_upper;
+	int sector;
+	iop_sys_clock_t start;
+	int timed;
+	int batched = flash_mx29_is_byte_mode(rii);
 
-	if ( !((rfw->m_option_flags >> 3) & 1) )
+	if ( !(rfw->m_option_flags & 8) )
 	{
-		int i;
-		int j;
-
-		if ( frw->m_update_sector_lower == frw->m_update_sector_upper )
-			printf("  Sector Clear (%d) ", frw->m_update_sector_upper);
+		if ( first == last )
+			printf("  Sector Clear (%d) ", last);
 		else
-			printf("  Sector Clear (%d-%d) ", frw->m_update_sector_lower, frw->m_update_sector_upper);
-		for ( i = 0; i < frw->m_update_sector_upper - frw->m_update_sector_lower + 1; i += 1 )
+			printf("  Sector Clear (%d-%d) ", first, last);
+		for ( sector = first; sector <= last; sector += 1 )
 			printf(".");
-		for ( j = 0; j < frw->m_update_sector_upper - frw->m_update_sector_lower + 1; j += 1 )
+		for ( sector = first; sector <= last; sector += 1 )
 			printf("\b");
 	}
-	for ( update_sector_cur = frw->m_update_sector_lower; update_sector_cur <= frw->m_update_sector_upper;
-				update_sector_cur += 1 )
+	timed = stage_start(rfw, &start);
+	if ( batched && flash_mx29_erase_sectors(rii, frw) )
+	{
+		printf(" sector erase failed!!!\n");
+		stage_finish(rfw, &start, timed, "Sector erase (failed)");
+		return 1;
+	}
+	for ( sector = first; sector <= last; sector += 1 )
 	{
 		message(rfw, "o");
-		flash_sector_erace_addr(rii, frw->m_type_list_element->m_sector_range[update_sector_cur].m_offset);
+		if ( !batched )
+			flash_sector_erase_addr(rii, frw->m_type_list_element->m_sector_range[sector].m_offset);
 	}
 	message(rfw, "\n");
+	stage_finish(rfw, &start, timed, batched ? "Sector erase (batch)" : "Sector erase");
+	return 0;
 }
 
 static void
@@ -1074,7 +1189,7 @@ UpdateSectorWrite(struct rominfo_item *rii, struct romflash_info *rfw, struct fl
 		else
 		{
 			message(rfw, "o");
-			flash_sector_erace_addr(rii, range_param->m_offset);
+			flash_sector_erase_addr(rii, range_param->m_offset);
 			flash_write_fast(rii, offset_aboslute + offs, addr_effective, range_length);
 			for ( flash_verify_trycnt = 1; !flash_verify_result && (rfw->m_option_verify >= flash_verify_trycnt);
 						flash_verify_trycnt += 1 )
@@ -1088,25 +1203,38 @@ UpdateSectorWrite(struct rominfo_item *rii, struct romflash_info *rfw, struct fl
 	message(rfw, "\n");
 }
 
-static struct type_list_item *SectorWriteCheck(const struct rominfo_item *rii, struct romflash_info *rfw)
+static struct type_list_item *SectorWriteCheck(
+	const struct rominfo_item *rii, const struct romflash_info *rfw, int update)
 {
-	struct type_list_item *result;
+	struct type_list_item *result = flash_type_search(rii);
+	int offset = rfw->m_option_offset;
+	int remaining = rfw->m_option_size;
+	int erase = !(rfw->m_option_flags & 0x10);
 
-	result = flash_type_search(rii);
 	if ( !result )
 	{
 		message(rfw, " unknown flash type!!!\n");
 		return 0;
 	}
-	if ( !!(rfw->m_option_offset & (result->m_erase_size - 1)) )
+	while ( remaining > 0 )
 	{
-		message(rfw, "\terror !!! write offset [0x%08x]\n", rfw->m_option_offset);
-		return 0;
-	}
-	if ( !!(rfw->m_option_block & (result->m_erase_size - 1)) && !rfw->m_option_block )
-	{
-		message(rfw, "\terror !!! block size [0x%08x]\n", 0);
-		return 0;
+		struct flash_rom_work frw;
+		int size = remaining;
+
+		if ( erase && size > rfw->m_option_block )
+			size = rfw->m_option_block;
+		/* When erasing, start each block at a sector boundary. A normal write
+		 * may end partway through its last sector. Update reads whole sectors
+		 * from the image buffer, so it must also end at a sector boundary. */
+		if ( flash_sector_search(result, offset, size, &frw) || frw.m_update_offset != offset ||
+			(erase && (size < remaining || update) && frw.m_update_length != size) )
+		{
+			printf("\twrite block at 0x%08x (size 0x%08x) does not fit the sector layout\n",
+				(unsigned int)offset, (unsigned int)size);
+			return 0;
+		}
+		offset += size;
+		remaining -= size;
 	}
 	return result;
 }
@@ -1125,11 +1253,17 @@ static int WriteWithRetry(struct rominfo_item *rii, struct romflash_info *rfw, s
 
 		cur_block = (rfw->m_option_block < cur_size) ? rfw->m_option_block : cur_size;
 		offset = rfw->m_option_size - cur_size;
+		/* Finish reading the image block before erasing its sectors. */
+		if ( !(rfw->m_option_flags & 1) && ReadData(rfw, offset, cur_block) )
+		{
+			printf(" file read error!!!\n");
+			return cur_size;
+		}
 		flash_reset(rii);
 		if ( !((rfw->m_option_flags >> 1) & 1) && !offset && !((rfw->m_option_flags >> 4) & 1) )
 		{
 			message(rfw, "  Clear flash memory\n");
-			flash_chip_erace(rii);
+			flash_chip_erase(rii);
 		}
 		if ( (rfw->m_option_flags & 0x12) == 2 )
 		{
@@ -1138,17 +1272,13 @@ static int WriteWithRetry(struct rominfo_item *rii, struct romflash_info *rfw, s
 				printf("sector search error!!!\n");
 				return cur_size;
 			}
-			FlashSectorErace(rii, rfw, &frw);
-		}
-		if ( !(rfw->m_option_flags & 1) && ReadData(rfw, offset, cur_block) )
-		{
-			printf(" file read error!!!\n");
-			return cur_size;
+			if ( FlashSectorErase(rii, rfw, &frw) )
+				return cur_size;
 		}
 		if ( FlashWriteAndVerify(rii, rfw, rfw->m_option_offset + offset, cur_block) )
 		{
 			retry_count += 1;
-			printf("Verify error !\n");
+			printf("Write/verify error !\n");
 			if ( rfw->m_option_retry < retry_count )
 			{
 				printf(" abort !!!\n");
@@ -1200,25 +1330,27 @@ static int FlashWriteWithRetry(struct rominfo_item *rii, struct romflash_info *r
 {
 	struct type_list_item *tli;
 	unsigned int write_result;
+	int update = (rfw->m_option_flags & 0x62) == 0x62;
 
 	tli = 0;
-	if ( rii->m_flash_size < rfw->m_option_offset + rfw->m_option_size )
+	if ( rfw->m_option_offset < 0 || rfw->m_option_offset >= rii->m_flash_size || rfw->m_option_size <= 0 ||
+		rfw->m_option_size > rii->m_flash_size - rfw->m_option_offset )
 	{
 		printf(" write offset, size error!!!\n\n");
 		*((vu8 *)0xBF802070) = 0xFF;
 		return 1;
-	}
-	if ( rii->m_flash_size < rfw->m_option_size )
-	{
-		v_message(rfw, "\twritesize change [0x%08x] => [0x%08x]\n", rfw->m_option_size, rii->m_flash_size);
-		rfw->m_option_size = rii->m_flash_size;
 	}
 	if ( !!(rfw->m_option_flags & 1) && rfw->m_option_block != rfw->m_option_size )
 	{
 		v_message(rfw, "\tblocksize change [0x%08x] => [0x%08x]\n", rfw->m_option_block, rfw->m_option_size);
 		rfw->m_option_block = rfw->m_option_size;
 	}
-	if ( !!((rfw->m_option_flags >> 1) & 1) && (tli = SectorWriteCheck(rii, rfw), !tli) )
+	if ( rfw->m_option_block <= 0 )
+	{
+		printf("\tinvalid block size [0x%08x]\n", (unsigned int)rfw->m_option_block);
+		return 1;
+	}
+	if ( (rfw->m_option_flags & 2) && (tli = SectorWriteCheck(rii, rfw, update), !tli) )
 		return 1;
 	message(
 		rfw,
@@ -1228,7 +1360,7 @@ static int FlashWriteWithRetry(struct rominfo_item *rii, struct romflash_info *r
 		(char *)rfw->m_option_addr + rfw->m_option_block - 1);
 	message(rfw, "  blocksize: %x(%dbytes)\n\n", rfw->m_option_block, rfw->m_option_block);
 	*((vu8 *)0xBF802070) = 1;
-	write_result = ((rfw->m_option_flags & 0x62) == 98) ? UpdateWithRetry(rii, rfw, tli) : WriteWithRetry(rii, rfw, tli);
+	write_result = update ? UpdateWithRetry(rii, rfw, tli) : WriteWithRetry(rii, rfw, tli);
 	if ( write_result )
 	{
 		printf("Error !!! ( remain %x )\n\n", write_result);
@@ -1238,6 +1370,20 @@ static int FlashWriteWithRetry(struct rominfo_item *rii, struct romflash_info *r
 	message(rfw, "Complete !\n\n");
 	*((vu8 *)0xBF802070) = 0;
 	return 0;
+}
+
+static int FlashWriteFile(struct rominfo_item *rii, struct romflash_info *rfi, const char *filename)
+{
+	int result;
+
+	if ( FileOpenAndCheck(rii, rfi, filename) )
+		return 1;
+	result = FlashWriteWithRetry(rii, rfi);
+	close(rfi->m_fd);
+	FreeSysMemory(rfi->m_option_addr);
+	rfi->m_fd = -1;
+	rfi->m_option_addr = NULL;
+	return result;
 }
 
 static int usage(int flag)
@@ -1468,27 +1614,15 @@ int _start(int argc, char **argv)
 		}
 		return 1;
 	}
-	if ( !!(rfi.m_option_flags & 1) )
-	{
-		if ( probe_flag )
-			rfi.m_option_flags &= ~8u;
-	}
-	else if ( i < argc )
-	{
+	if ( !(rfi.m_option_flags & 1) && i < argc )
 		flash_file_filename = argv[i];
-		if ( probe_flag )
-			rfi.m_option_flags &= ~8u;
-	}
-	else
-	{
-		if ( probe_flag )
-			rfi.m_option_flags &= ~8u;
-		if ( !((rfi.m_option_flags >> 7) & 1) )
-			return usage(1);
-	}
+	if ( probe_flag )
+		rfi.m_option_flags &= ~8u;
+	else if ( !(rfi.m_option_flags & 0x81) && !flash_file_filename )
+		return usage(1);
 	if ( !!((rfi.m_option_flags >> 3) & 1) )
 		rfi.m_option_flags &= ~4u;
-	if ( probe_flag && !!((rfi.m_option_flags >> 2) & 1) )
+	if ( !!((rfi.m_option_flags >> 2) & 1) )
 		probe_verbose = 1;
 	*((vu8 *)0xBF802070) = 0xFF;
 	rii = flash_probe(cur_list);
@@ -1538,36 +1672,28 @@ int _start(int argc, char **argv)
 		if ( non_windup )
 			printf(" no windup\n");
 	}
-	if ( (!((rfi.m_option_flags >> 2) & 1) && !probe_flag) || !probe_flag )
+	if ( probe_flag )
+		return 0;
+	if ( !!((rfi.m_option_flags >> 5) & 1) && (rii->m_flash_size <= 0x1FFFFF || rii->m_manufacturer != 4) )
 	{
-		if ( !!((rfi.m_option_flags >> 5) & 1) && (rii->m_flash_size <= 0x1FFFFF || rii->m_manufacturer != 4) )
-		{
-			printf("!non support bypass mode\n");
-			rfi.m_option_flags &= ~0x20u;
-		}
-		if ( !!((rfi.m_option_flags >> 7) & 1) )
-		{
-			printf("Clear flash memory\n");
-			flash_chip_erace(rii);
-			return 0;
-		}
-		else if ( !!(rfi.m_option_flags & 1) )
-		{
-			if ( !rfi.m_option_addr )
-				rfi.m_option_addr = (void *)0x80000;
-			if ( !rfi.m_option_size )
-				rfi.m_option_size = (rii->m_flash_size < 0x100000) ? rii->m_flash_size : 0x100000;
-			return FlashWriteWithRetry(rii, &rfi);
-		}
-		else if ( flash_file_filename && !FileOpenAndCheck(rii, &rfi, flash_file_filename) )
-		{
-			int retres;
-
-			retres = FlashWriteWithRetry(rii, &rfi);
-			close(rfi.m_fd);
-			return retres;
-		}
-		return 1;
+		printf("!non support bypass mode\n");
+		rfi.m_option_flags &= ~0x20u;
 	}
-	return 0;
+	if ( !!((rfi.m_option_flags >> 7) & 1) )
+	{
+		printf("Clear flash memory\n");
+		flash_chip_erase(rii);
+		return 0;
+	}
+	if ( rfi.m_option_flags & 1 )
+	{
+		if ( !rfi.m_option_addr )
+			rfi.m_option_addr = (void *)0x80000;
+		if ( !rfi.m_option_size )
+			rfi.m_option_size = (rii->m_flash_size < 0x100000) ? rii->m_flash_size : 0x100000;
+		return FlashWriteWithRetry(rii, &rfi);
+	}
+	if ( flash_file_filename )
+		return FlashWriteFile(rii, &rfi, flash_file_filename);
+	return 1;
 }
